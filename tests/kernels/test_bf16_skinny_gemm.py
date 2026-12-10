@@ -11,18 +11,28 @@ import regex as re
 import torch
 from torch import nn
 
-from vllm.model_executor.kernels.linear.cute_dsl import (
-    skinny_gemm_plans as skinny_plans,
-)
+from vllm.model_executor.kernels.linear import skinny_gemm_plans as skinny_plans
 from vllm.model_executor.kernels.linear.cute_dsl.skinny_gemm import (
     SkinnyGemmConfig,
+    shape_dynamic_skinny_gemm,
 )
+from vllm.model_executor.kernels.linear.triton_gemm import TritonGemmConfig
 from vllm.model_executor.layers.utils import maybe_use_skinny_gemm
 from vllm.models.deepseek_v32.nvidia import glm52_low_latency_gemm as glm52_gemm
 from vllm.models.kimi_k3.nvidia import low_latency_gemm as k3_gemm
 from vllm.models.kimi_k3.nvidia.low_latency_gemm import KIMI_K3_PROJECTIONS
 from vllm.models.qwen4_exp.nvidia import low_latency_gemm as qwen4_exp_gemm
 from vllm.platforms import current_platform
+
+
+@pytest.fixture(autouse=True)
+def _clear_plan_cache():
+    """`get_skinny_gemm_plan` memoizes per device, so tests that fake the
+    device capability must not see or leave a stale entry."""
+    skinny_plans.get_skinny_gemm_plan.cache_clear()
+    yield
+    skinny_plans.get_skinny_gemm_plan.cache_clear()
+
 
 # Keyed by local (N, K): (cute token counts, dsv3 token counts). 1536x7168 is
 # the unified shared_gate_up_proj/mla_g_proj entry (dsv3 M1..16).
@@ -1139,9 +1149,14 @@ def test_qwen4_exp_sm121_selected_shapes(
     ],
 )
 def test_skinny_gemm_plans_are_valid(
-    n: int, k: int, num_tokens: int, config: SkinnyGemmConfig
+    n: int, k: int, num_tokens: int, config: SkinnyGemmConfig | TritonGemmConfig
 ) -> None:
     """Every registered plan must satisfy the wrapper and kernel constraints."""
+    if isinstance(config, TritonGemmConfig):
+        # The kernel masks N and M but steps K unconditionally.
+        assert k % config.block_k == 0
+        assert config.block_m >= 16 and config.block_m % 16 == 0
+        return
     assert config.num_rows == num_tokens
     assert config.block_size % 32 == 0
     assert n % config.outputs_per_block == 0
@@ -1181,9 +1196,7 @@ def test_maybe_use_skinny_gemm(
     monkeypatch.setattr(
         skinny_plans.current_platform, "get_device_capability", lambda: (12, 1)
     )
-    monkeypatch.setattr(
-        skinny_plans.shape_dynamic_skinny_gemm, "is_available", lambda: True
-    )
+    monkeypatch.setattr(shape_dynamic_skinny_gemm, "is_available", lambda: True)
     monkeypatch.setenv("VLLM_BATCH_INVARIANT", str(int(batch_invariant)))
     layer: nn.Module
     if ndim == 2:
@@ -1717,3 +1730,90 @@ def test_fallback_preserves_default_method() -> None:
     output = method.apply(SimpleNamespace(weight=weight), x)
 
     torch.testing.assert_close(output, torch.nn.functional.linear(x, weight))
+
+
+SM86_CASES = [
+    pytest.param(n, k, num_tokens, id=f"{n}x{k}-m{num_tokens}")
+    for (n, k), plan in skinny_plans.SM86_SKINNY_GEMM_PLANS.items()
+    for num_tokens in plan
+]
+
+
+def _require_sm86() -> None:
+    if not current_platform.is_device_capability((8, 6)):
+        pytest.skip("The Triton GEMM plans are measured for SM86")
+
+
+def _assert_matches_cublas(
+    output: torch.Tensor, x: torch.Tensor, weight: torch.Tensor
+) -> None:
+    """Both paths accumulate the same products in FP32 and round once to
+    BF16, so they may differ by at most one BF16 ULP, which is at most
+    `2**-7` times the largest output element. A relative bound is
+    meaningless here because cancellation leaves near-zero elements."""
+    reference = torch.nn.functional.linear(x, weight)
+    torch.testing.assert_close(
+        output, reference, rtol=0, atol=reference.abs().max().item() * 2**-7
+    )
+
+
+@pytest.mark.parametrize("cuda_graph", [False, True])
+@pytest.mark.parametrize("n,k,num_tokens", SM86_CASES)
+def test_sm86_triton_selected_shapes(
+    n: int, k: int, num_tokens: int, cuda_graph: bool
+) -> None:
+    """Every planned entry is dispatched to Triton and matches cuBLAS."""
+    _require_sm86()
+    torch.manual_seed(42 + num_tokens)
+    x = torch.randn(num_tokens, k, dtype=torch.bfloat16, device="cuda")
+    weight = torch.randn(n, k, dtype=torch.bfloat16, device="cuda")
+    plan = skinny_plans.get_skinny_gemm_plan(n, k)
+    assert plan is not None
+    config = plan[num_tokens]
+    assert isinstance(config, TritonGemmConfig)
+    assert config.can_run(x, weight)
+
+    config.warmup(weight, num_tokens)
+    torch.accelerator.synchronize()
+    if not cuda_graph:
+        _assert_matches_cublas(
+            torch.ops.vllm.cuda_skinny_unquantized_gemm(x, weight), x, weight
+        )
+        return
+
+    # Warmup alone must leave the kernel compiled, or capture would fail.
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        output = torch.ops.vllm.cuda_skinny_unquantized_gemm(x, weight)
+    x.normal_()
+    graph.replay()
+    torch.accelerator.synchronize()
+
+    _assert_matches_cublas(output, x, weight)
+
+
+def test_sm86_triton_masks_partial_n_tile() -> None:
+    """The lm_head width is not a multiple of the widest planned N tile."""
+    _require_sm86()
+    n, k, num_tokens = 151936, 4096, 24
+    config = TritonGemmConfig(32, 256, 64, 3, 8)
+    assert n % config.block_n != 0
+    torch.manual_seed(7)
+    x = torch.randn(num_tokens, k, dtype=torch.bfloat16, device="cuda")
+    weight = torch.randn(n, k, dtype=torch.bfloat16, device="cuda")
+
+    _assert_matches_cublas(config.run(x, weight), x, weight)
+
+
+def test_sm86_unplanned_token_count_falls_back() -> None:
+    """A token count the plan misses stays bit-exactly on cuBLAS."""
+    _require_sm86()
+    (n, k), plan = next(iter(skinny_plans.SM86_SKINNY_GEMM_PLANS.items()))
+    num_tokens = next(m for m in range(1, 129) if m not in plan)
+    torch.manual_seed(11)
+    x = torch.randn(num_tokens, k, dtype=torch.bfloat16, device="cuda")
+    weight = torch.randn(n, k, dtype=torch.bfloat16, device="cuda")
+
+    output = torch.ops.vllm.cuda_skinny_unquantized_gemm(x, weight)
+
+    assert torch.equal(output, torch.nn.functional.linear(x, weight))

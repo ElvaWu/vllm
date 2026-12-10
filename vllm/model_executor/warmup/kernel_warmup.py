@@ -170,24 +170,22 @@ def _warmup_ll_bf16_router_gemm(model: torch.nn.Module) -> None:
 
 
 def _warmup_skinny_gemm(model: torch.nn.Module) -> None:
-    from vllm.model_executor.kernels.linear.cute_dsl.skinny_gemm import (
-        SkinnyGemmConfig,
-        shape_dynamic_skinny_gemm,
-    )
-    from vllm.model_executor.kernels.linear.cute_dsl.skinny_gemm_plans import (
+    """Prepare every planned skinny GEMM entry for CUDA graph capture."""
+    from vllm.model_executor.kernels.linear.skinny_gemm_plans import (
         get_skinny_gemm_plan,
     )
 
-    configs: set[SkinnyGemmConfig] = set()
+    warmed: set[tuple[int, int]] = set()
     for module in model.modules():
         if not getattr(module, "use_skinny_gemm", False):
             continue
-        plan = get_skinny_gemm_plan(*module.weight.shape)
-        if plan is not None:
-            configs.update(plan.values())
-    if configs:
-        # Compiled by cutedsl_warmup() below.
-        shape_dynamic_skinny_gemm.request_warmup_configs(torch.bfloat16, configs)
+        shape = (module.weight.shape[0], module.weight.shape[1])
+        if shape in warmed:
+            continue
+        warmed.add(shape)
+        plan = get_skinny_gemm_plan(*shape)
+        for num_tokens, config in (plan or {}).items():
+            config.warmup(module.weight, num_tokens)
 
 
 def _warmup_bf16x3_router_gemm(
@@ -338,11 +336,12 @@ def kernel_warmup(worker: "Worker", *, process_local_only: bool = False):
 
     _warmup_gemm_rs_ar()
 
+    _warmup_skinny_gemm(worker.get_model())
+
     if worker.vllm_config.kernel_config.enable_cutedsl_warmup:
         # TODO(roberto): Remove after registered CuTeDSL warmups are migrated
         # to the shared JIT warmup infrastructure.
         # https://github.com/vllm-project/vllm/pull/47451
-        _warmup_skinny_gemm(worker.get_model())
         cutedsl_warmup()
 
     if process_local_only:

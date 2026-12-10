@@ -25,6 +25,26 @@ class SkinnyGemmConfig:
     vector_width: int = 8
     static_k: int | None = None
 
+    # Plan-entry protocol; see `skinny_gemm_plans`.
+
+    @staticmethod
+    def is_available() -> bool:
+        return shape_dynamic_skinny_gemm.is_available()
+
+    def can_run(self, x: torch.Tensor, weight: torch.Tensor) -> bool:
+        return (
+            x.dtype == torch.bfloat16
+            and weight.is_cuda
+            and weight.is_contiguous()
+            and row_stride_ok(x, self)
+        )
+
+    def run(self, x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+        return shape_dynamic_skinny_gemm(x, weight, self)
+
+    def warmup(self, weight: torch.Tensor, num_tokens: int) -> None:
+        shape_dynamic_skinny_gemm.request_warmup_configs(weight.dtype, [self])
+
 
 def row_stride_ok(a: torch.Tensor, config: SkinnyGemmConfig) -> bool:
     """Whether the vectorized A loads stay aligned for a row-major `a`.

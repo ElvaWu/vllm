@@ -5,16 +5,20 @@
 Plans are keyed by device capability, local `(N, K)` weight shape and token
 count. A layer whose shape is listed runs the planned config for that token
 count; other token counts use `F.linear`. Entries are kept only where the
-skinny GEMM beats cuBLAS by more than 5% under CUDA graph replay.
+planned kernel beats cuBLAS by more than 5% under CUDA graph replay.
+
+A plan entry carries both the backend and its tile config: it exposes
+`is_available()`, `can_run(x, weight)`, `run(x, weight)` and
+`warmup(weight, num_tokens)`.
 """
 
-from vllm.model_executor.kernels.linear.cute_dsl.skinny_gemm import (
-    SkinnyGemmConfig,
-    shape_dynamic_skinny_gemm,
-)
+from functools import cache
+
+from vllm.model_executor.kernels.linear.cute_dsl.skinny_gemm import SkinnyGemmConfig
+from vllm.model_executor.kernels.linear.triton_gemm import TritonGemmConfig
 from vllm.platforms import current_platform
 
-SkinnyGemmPlan = dict[int, SkinnyGemmConfig]
+SkinnyGemmPlan = dict[int, SkinnyGemmConfig | TritonGemmConfig]
 
 # DGX Spark (GB10), measured on GLM-5.3-Flash local shapes at TP=2.
 SM121_SKINNY_GEMM_PLANS: dict[tuple[int, int], SkinnyGemmPlan] = {
@@ -476,9 +480,68 @@ SM100_SKINNY_GEMM_PLANS: dict[tuple[int, int], SkinnyGemmPlan] = {
     },
 }
 
+# RTX 3090, measured on the Qwen3-8B BF16 TP=1 local shapes at the decode
+# CUDA graph capture sizes with benchmarks/kernels/benchmark_bf16_skinny_gemm.py
+# (driver 595.71.05, torch 2.14.0+cu132, Triton 3.8.0, CUPTI under graph replay).
+# cuBLAS picks a kernel that reads the weights more than once from 24 tokens up,
+# which is where the margins get large. The LM head is absent: cuBLAS is already
+# within 5% of the roofline there for every captured size.
+SM86_SKINNY_GEMM_PLANS: dict[tuple[int, int], SkinnyGemmPlan] = {
+    # o_proj.
+    (4096, 4096): {
+        1: TritonGemmConfig(16, 64, 64, 4, 4),
+        2: TritonGemmConfig(16, 64, 64, 4, 4),
+        4: TritonGemmConfig(16, 64, 64, 4, 4),
+        8: TritonGemmConfig(16, 64, 128, 3, 4),
+        16: TritonGemmConfig(16, 64, 128, 3, 4),
+        24: TritonGemmConfig(16, 64, 64, 4, 4),
+        32: TritonGemmConfig(16, 64, 64, 4, 4),
+        40: TritonGemmConfig(32, 64, 32, 5, 4),
+        48: TritonGemmConfig(32, 128, 64, 4, 4),
+        56: TritonGemmConfig(32, 128, 64, 4, 4),
+        64: TritonGemmConfig(64, 64, 64, 5, 4),
+    },
+    # qkv_proj.
+    (6144, 4096): {
+        1: TritonGemmConfig(16, 64, 128, 3, 4),
+        16: TritonGemmConfig(16, 64, 64, 4, 4),
+        24: TritonGemmConfig(16, 64, 64, 4, 4),
+        32: TritonGemmConfig(16, 64, 64, 4, 4),
+        40: TritonGemmConfig(32, 64, 64, 3, 4),
+        48: TritonGemmConfig(32, 64, 64, 3, 8),
+        56: TritonGemmConfig(32, 64, 32, 5, 4),
+        64: TritonGemmConfig(32, 64, 64, 3, 4),
+    },
+    # gate_up_proj.
+    (24576, 4096): {
+        1: TritonGemmConfig(16, 64, 128, 4, 4),
+        24: TritonGemmConfig(32, 64, 128, 4, 8),
+        32: TritonGemmConfig(32, 64, 128, 4, 8),
+        40: TritonGemmConfig(64, 64, 128, 3, 4),
+        48: TritonGemmConfig(64, 64, 128, 3, 8),
+        56: TritonGemmConfig(64, 64, 128, 3, 8),
+        64: TritonGemmConfig(64, 64, 64, 5, 4),
+    },
+    # down_proj.
+    (4096, 12288): {
+        1: TritonGemmConfig(16, 64, 128, 4, 4),
+        2: TritonGemmConfig(16, 64, 128, 4, 4),
+        4: TritonGemmConfig(16, 64, 128, 4, 4),
+        8: TritonGemmConfig(16, 64, 128, 4, 8),
+        16: TritonGemmConfig(16, 64, 128, 4, 4),
+        24: TritonGemmConfig(32, 64, 128, 4, 8),
+        32: TritonGemmConfig(32, 64, 128, 4, 8),
+        40: TritonGemmConfig(64, 64, 128, 3, 8),
+        48: TritonGemmConfig(64, 64, 128, 3, 8),
+        56: TritonGemmConfig(64, 64, 128, 3, 8),
+        64: TritonGemmConfig(64, 64, 128, 3, 4),
+    },
+}
+
 SKINNY_GEMM_PLANS_BY_CAPABILITY: dict[
     tuple[int, int] | None, dict[tuple[int, int], SkinnyGemmPlan]
 ] = {
+    (8, 6): SM86_SKINNY_GEMM_PLANS,
     (10, 0): SM100_SKINNY_GEMM_PLANS,
     # B300: every entry also beats cuBLAS by at least 10% on SM103.
     (10, 3): SM100_SKINNY_GEMM_PLANS,
@@ -486,11 +549,13 @@ SKINNY_GEMM_PLANS_BY_CAPABILITY: dict[
 }
 
 
+@cache
 def get_skinny_gemm_plan(n: int, k: int) -> SkinnyGemmPlan | None:
     """Return the token-count plan for an `(N, K)` weight on this device."""
     plans = SKINNY_GEMM_PLANS_BY_CAPABILITY.get(
         current_platform.get_device_capability()
     )
-    if plans is None or not shape_dynamic_skinny_gemm.is_available():
+    plan = None if plans is None else plans.get((n, k))
+    if plan is None or not all(type(c).is_available() for c in plan.values()):
         return None
-    return plans.get((n, k))
+    return plan
