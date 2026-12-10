@@ -637,24 +637,14 @@ direct_register_custom_op(
 def cuda_skinny_unquantized_gemm_impl(
     x: torch.Tensor, weight: torch.Tensor
 ) -> torch.Tensor:
-    from vllm.model_executor.kernels.linear.cute_dsl.skinny_gemm import (
-        row_stride_ok,
-        shape_dynamic_skinny_gemm,
-    )
-    from vllm.model_executor.kernels.linear.cute_dsl.skinny_gemm_plans import (
+    from vllm.model_executor.kernels.linear.skinny_gemm_plans import (
         get_skinny_gemm_plan,
     )
 
     plan = get_skinny_gemm_plan(weight.shape[0], weight.shape[1])
     config = None if plan is None else plan.get(x.shape[0])
-    if (
-        config is not None
-        and x.dtype == torch.bfloat16
-        and weight.is_cuda
-        and weight.is_contiguous()
-        and row_stride_ok(x, config)
-    ):
-        return shape_dynamic_skinny_gemm(x, weight, config)
+    if config is not None and config.can_run(x, weight):
+        return config.run(x, weight)
     return torch.nn.functional.linear(x, weight)
 
 
@@ -673,7 +663,7 @@ direct_register_custom_op(
 
 def maybe_use_skinny_gemm(layer: torch.nn.Module) -> None:
     """Mark `layer` for the skinny GEMM if its weight shape has a plan."""
-    from vllm.model_executor.kernels.linear.cute_dsl.skinny_gemm_plans import (
+    from vllm.model_executor.kernels.linear.skinny_gemm_plans import (
         get_skinny_gemm_plan,
     )
 
